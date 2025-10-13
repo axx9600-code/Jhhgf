@@ -20,22 +20,46 @@ error_reporting(E_ALL);
 ini_set('display_errors', 1);
 
 // Configuration
-define('BOT_TOKEN', '1413318945:AAFGe5l-HJ8MIjtL1cqzacTmW8QPVYts5vw'); // Replace with your bot token
+// Use environment variable for bot token to avoid hardcoding secrets
+$__env_bot_token = getenv('BOT_TOKEN');
+define('BOT_TOKEN', $__env_bot_token !== false ? $__env_bot_token : '');
 define('DATABASE_FILE', 'users.json');
 
 // Helper function to send requests to Telegram
 function sendTelegramRequest($method, $data = []) {
     $url = "https://api.telegram.org/bot" . BOT_TOKEN . "/" . $method;
     
-    $ch = curl_init();
+    static $ch = null;
+    if ($ch === null) {
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        // Performance: enable gzip/deflate and set reasonable timeouts
+        if (defined('CURLOPT_ENCODING')) {
+            curl_setopt($ch, CURLOPT_ENCODING, '');
+        }
+        if (defined('CURLOPT_CONNECTTIMEOUT')) {
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+        }
+        if (defined('CURLOPT_TIMEOUT')) {
+            curl_setopt($ch, CURLOPT_TIMEOUT, 25);
+        }
+        if (defined('CURLOPT_TCP_KEEPALIVE')) {
+            curl_setopt($ch, CURLOPT_TCP_KEEPALIVE, 1);
+        }
+        if (defined('CURLOPT_HTTP_VERSION') && defined('CURL_HTTP_VERSION_2TLS')) {
+            curl_setopt($ch, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+        }
+    }
     curl_setopt($ch, CURLOPT_URL, $url);
-    curl_setopt($ch, CURLOPT_POST, true);
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($data));
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+    // Avoid 100-continue latency
+    curl_setopt($ch, CURLOPT_HTTPHEADER, [
+        'Expect:'
+    ]);
     
     $response = curl_exec($ch);
-    curl_close($ch);
     
     return json_decode($response, true);
 }
@@ -51,15 +75,30 @@ function sendMessage($chat_id, $text, $parse_mode = 'HTML') {
 
 // Database functions
 function loadUserData() {
+    static $cache = null;
+    if ($cache !== null) {
+        return $cache;
+    }
     if (file_exists(DATABASE_FILE)) {
         $data = file_get_contents(DATABASE_FILE);
-        return json_decode($data, true) ?: [];
+        $cache = json_decode($data, true) ?: [];
+        return $cache;
     }
-    return [];
+    $cache = [];
+    return $cache;
 }
 
 function saveUserData($data) {
-    file_put_contents(DATABASE_FILE, json_encode($data, JSON_PRETTY_PRINT));
+    // Cache for this request
+    static $cache = null;
+    $cache = $data;
+    
+    $json = json_encode($data, JSON_UNESCAPED_SLASHES);
+    $tmpFile = DATABASE_FILE . '.tmp';
+    // Write to temp file with lock, then atomic rename
+    file_put_contents($tmpFile, $json, LOCK_EX);
+    @chmod($tmpFile, 0640);
+    rename($tmpFile, DATABASE_FILE);
 }
 
 function getUserStripeKey($user_id) {
@@ -77,24 +116,104 @@ function setUserStripeKey($user_id, $stripe_key) {
 function makeStripeRequest($endpoint, $data, $stripe_key) {
     $url = "https://api.stripe.com/v1/" . $endpoint;
     
-    $ch = curl_init();
+    static $ch = null;
+    if ($ch === null) {
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        if (defined('CURLOPT_ENCODING')) {
+            curl_setopt($ch, CURLOPT_ENCODING, '');
+        }
+        if (defined('CURLOPT_CONNECTTIMEOUT')) {
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+        }
+        if (defined('CURLOPT_TIMEOUT')) {
+            curl_setopt($ch, CURLOPT_TIMEOUT, 25);
+        }
+        if (defined('CURLOPT_TCP_KEEPALIVE')) {
+            curl_setopt($ch, CURLOPT_TCP_KEEPALIVE, 1);
+        }
+        if (defined('CURLOPT_HTTP_VERSION') && defined('CURL_HTTP_VERSION_2TLS')) {
+            curl_setopt($ch, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+        }
+    }
     curl_setopt($ch, CURLOPT_URL, $url);
-    curl_setopt($ch, CURLOPT_POST, true);
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($data));
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
+    $headers = [
         'Authorization: Bearer ' . $stripe_key,
-        'Content-Type: application/x-www-form-urlencoded'
-    ]);
+        'Content-Type: application/x-www-form-urlencoded',
+        'Expect:'
+    ];
+    curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     
     $response = curl_exec($ch);
     $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     
     return [
         'response' => json_decode($response, true),
         'http_code' => $http_code
+    ];
+}
+
+// Card validation helpers to avoid unnecessary Stripe calls
+function luhnCheck($number) {
+    $sum = 0;
+    $alt = false;
+    for ($i = strlen($number) - 1; $i >= 0; $i--) {
+        $n = (int) $number[$i];
+        if ($alt) {
+            $n *= 2;
+            if ($n > 9) {
+                $n -= 9;
+            }
+        }
+        $sum += $n;
+        $alt = !$alt;
+    }
+    return $sum % 10 === 0;
+}
+
+function parseAndValidateCard($card_data) {
+    $parts = array_map('trim', explode('|', $card_data));
+    if (count($parts) < 4) {
+        return ['success' => false, 'message' => 'Invalid card format. Use number|month|year|cvc'];
+    }
+    list($number, $month, $year, $cvc) = $parts;
+    if (!ctype_digit($number) || strlen($number) < 12 || strlen($number) > 19) {
+        return ['success' => false, 'message' => 'Invalid card number length'];
+    }
+    if (!luhnCheck($number)) {
+        return ['success' => false, 'message' => 'Invalid card number (Luhn failed)'];
+    }
+    if (!ctype_digit($month)) {
+        return ['success' => false, 'message' => 'Invalid expiry month'];
+    }
+    $monthInt = (int) $month;
+    if ($monthInt < 1 || $monthInt > 12) {
+        return ['success' => false, 'message' => 'Expiry month must be 1-12'];
+    }
+    if (!ctype_digit($year)) {
+        return ['success' => false, 'message' => 'Invalid expiry year'];
+    }
+    $yearInt = (int) $year;
+    if ($yearInt < 100) {
+        $yearInt += 2000;
+    }
+    $currentYear = (int) date('Y');
+    $currentMonth = (int) date('n');
+    if ($yearInt < $currentYear || ($yearInt === $currentYear && $monthInt < $currentMonth)) {
+        return ['success' => false, 'message' => 'Card is expired'];
+    }
+    if (!ctype_digit($cvc) || strlen($cvc) < 3 || strlen($cvc) > 4) {
+        return ['success' => false, 'message' => 'Invalid CVC'];
+    }
+    return [
+        'success' => true,
+        'number' => $number,
+        'exp_month' => $monthInt,
+        'exp_year' => $yearInt,
+        'cvc' => $cvc
     ];
 }
 
@@ -125,21 +244,19 @@ function createPaymentMethod($card_data) {
 }
 
 function createCardSource($card_data, $stripe_key) {
-    $parts = explode('|', $card_data);
-    if (count($parts) < 4) {
-        return ['success' => false, 'message' => 'Invalid card format'];
+    $validated = parseAndValidateCard($card_data);
+    if (!$validated['success']) {
+        return ['success' => false, 'message' => $validated['message']];
     }
-    
-    list($number, $month, $year, $cvc) = $parts;
     
     // Try creating a source instead
     $source_data = [
         'type' => 'card',
         'currency' => 'aud',
-        'card[number]' => $number,
-        'card[exp_month]' => $month,
-        'card[exp_year]' => $year,
-        'card[cvc]' => $cvc
+        'card[number]' => $validated['number'],
+        'card[exp_month]' => $validated['exp_month'],
+        'card[exp_year]' => $validated['exp_year'],
+        'card[cvc]' => $validated['cvc']
     ];
     
     $result = makeStripeRequest('sources', $source_data, $stripe_key);
@@ -450,23 +567,21 @@ function createPaymentIntent($card_data, $stripe_key, $amount = 100) { // $1.00 
     
     $payment_intent = $payment_intent_result['response'];
     
-    // Step 2: Create Payment Method
-    $card_parts = explode('|', $card_data);
-    if (count($card_parts) < 4) {
+    // Step 2: Validate and Create Payment Method
+    $validated = parseAndValidateCard($card_data);
+    if (!$validated['success']) {
         return [
             'success' => false,
-            'message' => 'Invalid card format'
+            'message' => $validated['message']
         ];
     }
     
-    list($number, $month, $year, $cvc) = $card_parts;
-    
     $payment_method_data = [
         'type' => 'card',
-        'card[number]' => $number,
-        'card[exp_month]' => $month,
-        'card[exp_year]' => $year,
-        'card[cvc]' => $cvc
+        'card[number]' => $validated['number'],
+        'card[exp_month]' => $validated['exp_month'],
+        'card[exp_year]' => $validated['exp_year'],
+        'card[cvc]' => $validated['cvc']
     ];
     
     $payment_method_result = makeStripeRequest('payment_methods', $payment_method_data, $stripe_key);
@@ -644,88 +759,7 @@ elseif (strpos($text, '/chk') === 0) {
     }
 }
 
-elseif (strpos($text, '/invoice') === 0) {
-    $stripe_key = getUserStripeKey($user_id);
-    if (!$stripe_key) {
-        sendMessage($chat_id, "❌ <b>No Stripe key found!</b>\n\nPlease set your key first using: <code>/setkey sk_xxxxx</code>");
-    } else {
-        sendMessage($chat_id, "🔄 <b>Creating $1.00 AUD invoice...</b>");
-        
-        $result = createInvoice($stripe_key);
-        
-        if ($result['success']) {
-            $invoice = $result['invoice'];
-            $response_text = "✅ <b>INVOICE CREATED</b>\n\n";
-            $response_text .= "📄 <b>Invoice Details:</b>\n";
-            $response_text .= "• Invoice ID: <code>" . $invoice['id'] . "</code>\n";
-            $response_text .= "• Amount: $" . $result['amount'] . " " . $result['currency'] . "\n";
-            $response_text .= "• Status: " . strtoupper($invoice['status']) . "\n";
-            $response_text .= "• Number: " . ($invoice['number'] ?? 'N/A') . "\n";
-            $response_text .= "• Created: " . date('Y-m-d H:i:s', $invoice['created']) . "\n";
-            if (isset($invoice['hosted_invoice_url'])) {
-                $response_text .= "• Invoice URL: " . $invoice['hosted_invoice_url'] . "\n";
-            }
-            $response_text .= "\n💰 <b>To pay this invoice:</b>\n";
-            $response_text .= "<code>/pay " . $invoice['id'] . " 4242424242424242|12|25|123</code>\n";
-            $response_text .= "\n<i>Replace the card details with your actual card</i>";
-            
-            sendMessage($chat_id, $response_text);
-        } else {
-            sendMessage($chat_id, "❌ <b>INVOICE CREATION FAILED</b>\n\n" . $result['message']);
-        }
-    }
-}
-
-elseif (strpos($text, '/pay') === 0) {
-    $stripe_key = getUserStripeKey($user_id);
-    if (!$stripe_key) {
-        sendMessage($chat_id, "❌ <b>No Stripe key found!</b>\n\nPlease set your key first using: <code>/setkey sk_xxxxx</code>");
-    } else {
-        $parts = explode(' ', $text, 3);
-        if (count($parts) < 3) {
-            sendMessage($chat_id, "❌ Please provide invoice ID and card details.\n\n<b>Usage:</b> <code>/pay in_xxxxx 4242424242424242|12|25|123</code>");
-        } else {
-            $invoice_id = trim($parts[1]);
-            $card_data = trim($parts[2]);
-            
-            if (!preg_match('/^in_/', $invoice_id)) {
-                sendMessage($chat_id, "❌ Invalid invoice ID format. Should start with 'in_'");
-                return;
-            }
-            
-            sendMessage($chat_id, "🔄 <b>Processing invoice payment...</b>");
-            
-            $result = payInvoice($invoice_id, $card_data, $stripe_key);
-            
-            if ($result['success']) {
-                $invoice = $result['invoice'];
-                $card = $result['card'];
-                $response_text = "✅ <b>INVOICE PAID SUCCESSFULLY</b>\n\n";
-                $response_text .= "📄 <b>Invoice Details:</b>\n";
-                $response_text .= "• Invoice ID: <code>" . $invoice['id'] . "</code>\n";
-                $response_text .= "• Amount: $" . number_format($invoice['amount_paid'] / 100, 2) . " AUD\n";
-                $response_text .= "• Status: " . strtoupper($invoice['status']) . "\n";
-                $response_text .= "• Paid: " . date('Y-m-d H:i:s', $invoice['status_transitions']['paid_at']) . "\n\n";
-                
-                $response_text .= "💳 <b>Card Used:</b>\n";
-                $response_text .= "• Brand: " . strtoupper($card['brand'] ?? 'Unknown') . "\n";
-                $response_text .= "• Last4: " . ($card['last4'] ?? 'Unknown') . "\n";
-                $response_text .= "• Country: " . strtoupper($card['country'] ?? 'Unknown') . "\n";
-                $response_text .= "• Funding: " . ucfirst($card['funding'] ?? 'Unknown') . "\n";
-                
-                if (isset($invoice['receipt_url'])) {
-                    $response_text .= "\n🧾 Receipt: " . $invoice['receipt_url'];
-                }
-                
-                $response_text .= "\n\n💰 <i>Payment completed successfully!</i>";
-                
-                sendMessage($chat_id, $response_text);
-            } else {
-                sendMessage($chat_id, "❌ <b>PAYMENT FAILED</b>\n\n" . $result['message']);
-            }
-        }
-    }
-}
+// Removed duplicate /invoice and /pay handlers
 
 elseif (strpos($text, '/link') === 0) {
     $stripe_key = getUserStripeKey($user_id);
